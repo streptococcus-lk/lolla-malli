@@ -1,0 +1,100 @@
+name: Refresh Token
+
+on:
+  schedule:
+    - cron: "0 */12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-token:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update Encrypted Token
+        env:
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          TARGET_HOST: ${{ secrets.TARGET_HOST }}
+        run: |
+          node -e '
+          const fs = require("fs");
+
+          function toBase64Url(bytes) {
+            return Buffer.from(bytes)
+              .toString("base64")
+              .replace(/\+/g, "-")
+              .replace(/\//g, "_")
+              .replace(/=+$/, "");
+          }
+
+          (async () => {
+            const secret = process.env.SECRET_KEY;
+            const host = process.env.TARGET_HOST;
+            if (!secret || !host) {
+              throw new Error("Required secrets are missing");
+            }
+
+            const res = await fetch(`https://api.${host}/accounts`, {
+              method: "POST",
+              headers: {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Origin": `https://${host}`,
+                "Referer": `https://${host}/`
+              }
+            });
+
+            const json = await res.json();
+            if (json?.status !== "ok" || !json?.data?.token) {
+              throw new Error("Token request failed");
+            }
+
+            const keyHash = await crypto.subtle.digest(
+              "SHA-256",
+              new TextEncoder().encode(secret)
+            );
+            const cryptoKey = await crypto.subtle.importKey(
+              "raw",
+              keyHash,
+              { name: "AES-GCM" },
+              false,
+              ["encrypt"]
+            );
+
+            const iv = crypto.getRandomValues(new Uint8Array(12));
+            const payload = JSON.stringify({ token: json.data.token });
+            const cipher = new Uint8Array(
+              await crypto.subtle.encrypt(
+                { name: "AES-GCM", iv },
+                cryptoKey,
+                new TextEncoder().encode(payload)
+              )
+            );
+
+            const combined = new Uint8Array(iv.length + cipher.length);
+            combined.set(iv, 0);
+            combined.set(cipher, iv.length);
+
+            fs.writeFileSync(
+              "token.json",
+              JSON.stringify(
+                {
+                  data: toBase64Url(combined),
+                  updatedAt: new Date().toISOString()
+                },
+                null,
+                2
+              ) + "\n"
+            );
+          })();
+          '
+
+      - name: Commit token.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add token.json
+          git diff --staged --quiet || git commit -m "chore: update token"
+          git push
